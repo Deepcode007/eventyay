@@ -114,7 +114,7 @@ Agent-oriented detail lives in [`.github/instructions/git-commit.instructions.md
 - Follow existing project conventions.
 - Add or update tests when behavior changes.
 - Run tests and linters locally before pushing; **ensure CI is green** before you request review.
-- Typical checks (from `app/`): `pytest tests/` after syncing dependencies and migrating as described in [`README.rst`](README.rst) and [`agents.md`](agents.md).
+- From `app/`, run `DJANGO_SETTINGS_MODULE=eventyay.config.settings pytest tests/stable` after completing the setup in [`README.rst`](README.rst). See the [testing guide](doc/developer-guide/testing.rst) for the talk and ticket test collection checks.
 
 ### Bug Reports
 

@@ -189,11 +189,8 @@ Run Celery locally when working on background tasks:
 
    celery -A eventyay worker -l info
 
-Run the test suite:
-
-.. code-block:: bash
-
-   pytest tests/
+See :doc:`testing` for the stable test suite and the collection checks used
+in CI.
 
 Mobile testing note
 ~~~~~~~~~~~~~~~~~~~

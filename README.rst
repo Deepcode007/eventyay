@@ -586,11 +586,14 @@ Build production assets:
 
    make production
 
-Run tests:
+Run the stable test suite used in CI:
 
 .. code-block:: bash
 
-   pytest tests/
+   DJANGO_SETTINGS_MODULE=eventyay.config.settings pytest tests/stable
+
+See the `testing guide <doc/developer-guide/testing.rst>`_ for the talk and
+ticket test collection checks.
 
 Compile translations:
 
