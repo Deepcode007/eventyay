@@ -2,7 +2,7 @@ from pathlib import Path
 
 from django.core.exceptions import ValidationError
 from django.utils.translation import gettext_lazy as _
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django_scopes import scope
 from drf_spectacular.utils import extend_schema_field
 from rest_flex_fields.serializers import FlexFieldsSerializerMixin
@@ -27,6 +27,12 @@ from eventyay.base.models.profile import SpeakerProfile, give_account_first_name
 from eventyay.base.models.question import TalkQuestionTarget
 from eventyay.common.social_links import serialize_social_link
 from eventyay.common.text.rich_text import is_empty_rich_text
+from eventyay.eventyay_common.services.email import (
+    EMAIL_UNAVAILABLE,
+    is_email_claimed_elsewhere,
+    is_email_conflict_error,
+    lock_email,
+)
 from eventyay.person.photos import PHOTO_HELP, prepare_speaker_photo
 from eventyay.talk_rules.orga import is_reviewer_only_for_event
 from eventyay.talk_rules.submission import get_request_team
@@ -315,6 +321,8 @@ class SpeakerUpdateSerializer(SpeakerOrgaSerializer):
         user_fields = validated_data.pop('user', None) or {}
         availabilities_data = validated_data.pop('availabilities', None)
         with transaction.atomic(), scope(event=instance.event):
+            if email := user_fields.get('email'):
+                lock_email(email)
             # Lock User before SpeakerProfile (same order as delete_event_profile and add_speaker).
             User.objects.select_for_update().filter(pk=instance.user_id).first()
             try:
@@ -333,7 +341,12 @@ class SpeakerUpdateSerializer(SpeakerOrgaSerializer):
                 self._handle_availabilities(instance, availabilities_data, field='person')
             for key, value in user_fields.items():
                 setattr(instance.user, key, value)
-                instance.user.save(update_fields=[key])
+                try:
+                    instance.user.save(update_fields=[key])
+                except IntegrityError as exc:
+                    if not is_email_conflict_error(exc):
+                        raise
+                    raise exceptions.ValidationError({'email': [EMAIL_UNAVAILABLE]}) from exc
             # An account without a name takes its first one from the event, as in the profile form.
             give_account_first_name(instance.user, instance.display_name)
             if avatar:
@@ -349,8 +362,10 @@ class SpeakerUpdateSerializer(SpeakerOrgaSerializer):
         if value is None:
             raise exceptions.ValidationError('This field may not be null.')
         value = value.lower()
-        if User.objects.exclude(pk=self.instance.pk).filter(email__iexact=value).exists():
-            raise exceptions.ValidationError('Email already exists in system.')
+        if value != (self.instance.user.email or '').strip().lower() and is_email_claimed_elsewhere(
+            value, self.instance.user_id
+        ):
+            raise exceptions.ValidationError(EMAIL_UNAVAILABLE)
         return value
 
     class Meta(SpeakerOrgaSerializer.Meta):

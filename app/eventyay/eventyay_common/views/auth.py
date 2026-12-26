@@ -20,8 +20,8 @@ from django.contrib.auth import (
     logout as auth_logout,
 )
 from django.contrib.auth.tokens import default_token_generator
-from django.core.exceptions import PermissionDenied
-from django.db import transaction
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.db import IntegrityError, transaction
 from django.http import HttpRequest
 from django.shortcuts import redirect, render
 from django.urls import reverse
@@ -55,6 +55,7 @@ from eventyay.base.services.teams import (
     get_team_invite_event_name,
     invite_belongs_to,
 )
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE, is_email_conflict_error
 from eventyay.helpers.cookies import set_cookie_without_samesite
 from eventyay.helpers.jwt_generate import generate_sso_token
 from eventyay.multidomain.middlewares import get_cookie_domain
@@ -279,32 +280,39 @@ def invite(request: HttpRequest, token):
     if request.method == 'POST':
         with transaction.atomic():
             if form.is_valid():
-                user = User.objects.create_user(
-                    form.cleaned_data['email'],
-                    form.cleaned_data['password'],
-                    locale=request.LANGUAGE_CODE,
-                    timezone=request.timezone if hasattr(request, 'timezone') else settings.TIME_ZONE,
-                )
-                user = authenticate(
-                    request=request,
-                    email=user.email,
-                    password=form.cleaned_data['password'],
-                )
-                user.log_action('eventyay.eventyay_common.auth.user.created', user=user)
-                auth_login(request, user)
-                request.session['eventyay_auth_login_time'] = int(time.time())
-                request.session['eventyay_auth_long_session'] = (
-                    settings.EVENTYAY_LONG_SESSIONS and form.cleaned_data.get('keep_logged_in', False)
-                )
-                inv.user = user
-                inv.save(update_fields=['user'])
-                messages.success(
-                    request,
-                    _('Welcome to eventyay! Please accept or decline your invitation to the team "{}".').format(
-                        inv.team.name
-                    ),
-                )
-                return redirect_to_local_url(request.path)
+                try:
+                    with transaction.atomic():
+                        user = User.objects.create_user(
+                            form.cleaned_data['email'],
+                            form.cleaned_data['password'],
+                            locale=request.LANGUAGE_CODE,
+                            timezone=request.timezone if hasattr(request, 'timezone') else settings.TIME_ZONE,
+                        )
+                except IntegrityError as exc:
+                    if not is_email_conflict_error(exc):
+                        raise
+                    form.add_error('email', ValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
+                else:
+                    user = authenticate(
+                        request=request,
+                        email=user.email,
+                        password=form.cleaned_data['password'],
+                    )
+                    user.log_action('eventyay.eventyay_common.auth.user.created', user=user)
+                    auth_login(request, user)
+                    request.session['eventyay_auth_login_time'] = int(time.time())
+                    request.session['eventyay_auth_long_session'] = (
+                        settings.EVENTYAY_LONG_SESSIONS and form.cleaned_data.get('keep_logged_in', False)
+                    )
+                    inv.user = user
+                    inv.save(update_fields=['user'])
+                    messages.success(
+                        request,
+                        _('Welcome to eventyay! Please accept or decline your invitation to the team "{}".').format(
+                            inv.team.name
+                        ),
+                    )
+                    return redirect_to_local_url(request.path)
     ctx['form'] = form
     ctx['password_requirement'] = PASSWORD_COMPLEXITY_ERROR
     pw_errors = form.errors.get('password', []) if form.is_bound else []

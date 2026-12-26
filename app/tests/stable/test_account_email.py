@@ -1,3 +1,4 @@
+import time
 from urllib.parse import urlsplit
 
 import pytest
@@ -7,15 +8,28 @@ from allauth.account.models import EmailAddress, EmailConfirmationHMAC
 from bs4 import BeautifulSoup
 from django.contrib import messages
 from django.contrib.auth import SESSION_KEY, authenticate
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.test import Client, override_settings
 from django.urls import reverse
+from django_scopes import scope
+from psycopg.errors import UniqueViolation
+from rest_framework.exceptions import ValidationError as APIValidationError
 
-from eventyay.base.models import User
+from eventyay.api.serializers.speaker import SpeakerUpdateSerializer
+from eventyay.base.forms.auth import RegistrationForm
+from eventyay.base.models import NotificationSetting, SpeakerProfile, Submission, TeamInvite, User
+from eventyay.base.models.auth import EmailOwnershipConflict, StaffSession
+from eventyay.base.models.auth_token import UserApiToken
+from eventyay.cfp.flow import UserStep
 from eventyay.common.consts import KEY_SIGNUP_KEEP_LOGGED_IN
+from eventyay.control.forms.users import UserEditForm
 from eventyay.eventyay_common.forms.email import AccountSignupForm, AddAccountEmailForm
-from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE, is_email_conflict_error
+from eventyay.orga.forms.submission import AddSpeakerForm
 from eventyay.person.forms.auth import LoginInfoForm
+from eventyay.person.forms.profile import SpeakerProfileForm
+from eventyay.person.forms.user import UserForm
 
 
 pytestmark = pytest.mark.django_db
@@ -532,18 +546,495 @@ def test_user_full_save_retries_after_generated_code_collision(user):
     assert user.email == 'updated@example.com'
 
 
-def test_user_full_save_propagates_duplicate_email_without_retrying_code(user, mocker):
+@pytest.mark.parametrize('stale_precheck', [False, True])
+def test_user_full_save_propagates_duplicate_email_without_retrying_code(user, mocker, stale_precheck):
     existing = User.objects.create_user(email='existing@example.com')
     original_email = user.email
     original_code = user.code
     assign_code = mocker.spy(User, 'assign_code')
+    if stale_precheck:
+        mocker.patch('eventyay.eventyay_common.services.email.is_email_claimed_elsewhere', return_value=False)
 
     user.email = existing.email
-    with pytest.raises(IntegrityError):
+    with pytest.raises(IntegrityError) as exc_info:
         user.save()
 
+    if stale_precheck:
+        assert not isinstance(exc_info.value, EmailOwnershipConflict)
+        assert isinstance(exc_info.value.__cause__, UniqueViolation)
+        assert exc_info.value.__cause__.diag.constraint_name == 'base_user_email_key'
+    else:
+        assert isinstance(exc_info.value, EmailOwnershipConflict)
     assert assign_code.call_count == 0
     assert user.code == original_code
     user.refresh_from_db()
     assert user.email == original_email
     assert user.code == original_code
+
+
+def test_user_create_and_save_reject_verified_secondary_email(user, mocker):
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=user, email=email, verified=True)
+    schedule = mocker.patch('eventyay.base.services.user.schedule_account_hash_update')
+
+    with pytest.raises(EmailOwnershipConflict) as create_exc:
+        User.objects.create_user(email=email.upper(), password='unique-password-776!')
+    assert str(create_exc.value) == str(EMAIL_UNAVAILABLE)
+    assert not User.objects.filter(email=email).exists()
+    assert not NotificationSetting.objects.filter(user__email=email).exists()
+
+    other = User.objects.create_user(email='other@example.com')
+    schedule.reset_mock()
+    other.email = email.upper()
+    with pytest.raises(EmailOwnershipConflict):
+        other.save(update_fields=['email'])
+    other.refresh_from_db()
+    assert other.email == 'other@example.com'
+    assert schedule.call_count == 0
+
+
+def test_user_save_allows_own_secondary_and_pending_secondary(user):
+    pending = 'pending-sec@example.com'
+    own_sec = 'own-sec@example.com'
+    EmailAddress.objects.create(user=user, email=pending, verified=False)
+    EmailAddress.objects.create(user=user, email=own_sec, verified=True)
+
+    claimant = User.objects.create_user(email=pending)
+    assert claimant.email == pending
+
+    user.email = own_sec.upper()
+    user.save(update_fields=['email'])
+    user.refresh_from_db()
+    assert user.email == own_sec
+
+
+def test_legacy_conflicting_account_allows_unchanged_and_unrelated_saves(user, mocker):
+    other = User.objects.create_user(email='other@example.com')
+    EmailAddress.objects.create(user=other, email=user.email, verified=True)
+    original_email = user.email
+
+    lock_spy = mocker.patch('eventyay.eventyay_common.services.email.lock_email')
+    deferred = User.objects.only('pk', 'fullname').get(pk=user.pk)
+    deferred.fullname = 'Deferred Name'
+    deferred.save()
+    assert lock_spy.call_count == 0
+    user.refresh_from_db()
+    assert user.fullname == 'Deferred Name'
+    assert user.email == original_email
+
+    loaded = User.objects.get(pk=user.pk)
+    User.objects.filter(pk=user.pk).update(email='concurrent@example.com')
+    loaded.fullname = 'Full Save Name'
+    loaded.save()
+    assert lock_spy.call_count == 0
+
+    # An explicit email write still checks the current database value after a concurrent change.
+    loaded.email = original_email.upper()
+    with pytest.raises(EmailOwnershipConflict):
+        loaded.save(update_fields=['email'])
+    loaded.refresh_from_db()
+    assert loaded.fullname == 'Full Save Name'
+    assert loaded.email == 'concurrent@example.com'
+
+
+def test_unsaved_instance_with_pk_still_checks_email_ownership(user):
+    owner = User.objects.create_user(email='owner@example.com')
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=owner, email=email, verified=True)
+    original_email = user.email
+
+    detached = User(pk=user.pk, email=email)
+    with pytest.raises(EmailOwnershipConflict) as exc_info:
+        detached.save(update_fields=['email'])
+    assert is_email_conflict_error(exc_info.value)
+
+    user.refresh_from_db()
+    assert user.email == original_email
+
+
+def test_user_save_rejects_verified_secondary_with_deferred_event(user):
+    owner = User.objects.create_user(email='owner@example.com')
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=owner, email=email, verified=True)
+    original_email = user.email
+
+    deferred = User.objects.only('pk', 'email').get(pk=user.pk)
+    deferred.email = email.upper()
+    with pytest.raises(EmailOwnershipConflict):
+        deferred.save()
+
+    user.refresh_from_db()
+    assert user.email == original_email
+
+
+def test_event_identity_rejects_verified_secondary_email(event):
+    owner = User.objects.create_user(email='owner@example.com')
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=owner, email=email, verified=True)
+
+    with scope(event=event):
+        with pytest.raises(EmailOwnershipConflict):
+            User.objects.create_user(email=email, event=event)
+        assert not User.objects.filter(email=email).exists()
+
+        persona = User.objects.create_user(email='persona@example.com', event=event)
+        persona.email = email.upper()
+        with pytest.raises(EmailOwnershipConflict):
+            persona.save(update_fields=['email'])
+        persona.refresh_from_db()
+        assert persona.email == 'persona@example.com'
+
+        # Existing event-only changes without rewriting email remain allowed.
+        persona.event = None
+        persona.save(update_fields=['event'])
+        persona.refresh_from_db()
+        assert persona.event_id is None
+
+
+def test_cfp_user_form_success_and_verified_secondary_conflicts(user, event, rf, mocker):
+    new_email = 'fresh-speaker@example.com'
+    success_form = UserForm(
+        event=event,
+        data={
+            'register_name': 'Fresh Speaker',
+            'register_email': new_email.upper(),
+            'register_password': 'Strong-Password-123!',
+            'register_password_repeat': 'Strong-Password-123!',
+        },
+    )
+    assert success_form.is_valid()
+    uid = success_form.save()
+    created_user = User.objects.get(pk=uid)
+    assert created_user.email == new_email
+    assert created_user.fullname == 'Fresh Speaker'
+
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=user, email=email, verified=True)
+
+    form = UserForm(
+        event=event,
+        data={
+            'register_name': 'New Speaker',
+            'register_email': email.upper(),
+            'register_password': 'Strong-Password-123!',
+            'register_password_repeat': 'Strong-Password-123!',
+        },
+    )
+    assert not form.is_valid()
+    assert form.has_error('register_email', 'email_taken')
+    assert str(form.errors['register_email'][0]) == str(EMAIL_UNAVAILABLE)
+
+    # Exercise the real save-time conflict path when pre-validation passed.
+    mocker.patch.object(UserForm, '_clean_register')
+    race_form = UserForm(
+        event=event,
+        data={
+            'register_name': 'New Speaker',
+            'register_email': email.upper(),
+            'register_password': 'Strong-Password-123!',
+            'register_password_repeat': 'Strong-Password-123!',
+        },
+    )
+    assert race_form.is_valid()
+    with pytest.raises(ValidationError) as exc_info:
+        race_form.save()
+    assert exc_info.value.error_dict['register_email'][0].code == 'email_taken'
+    assert str(exc_info.value.error_dict['register_email'][0].message) == str(EMAIL_UNAVAILABLE)
+    assert not User.objects.filter(email=email).exists()
+
+    # UserStep.done() revalidates and preserves register_email/email_taken.
+    mocker.stopall()
+    step = UserStep(event=event)
+    request = rf.get('/')
+    request.user = type('Anon', (), {'is_authenticated': False})()
+    mocker.patch.object(step, 'get_form', return_value=UserForm(
+        event=event,
+        data={
+            'register_name': 'New Speaker',
+            'register_email': email.upper(),
+            'register_password': 'Strong-Password-123!',
+            'register_password_repeat': 'Strong-Password-123!',
+        },
+    ))
+    with pytest.raises(ValidationError) as step_exc:
+        step.done(request)
+    assert step_exc.value.error_dict['register_email'][0].code == 'email_taken'
+    assert str(step_exc.value.error_dict['register_email'][0].message) == str(EMAIL_UNAVAILABLE)
+
+
+def test_speaker_create_does_not_attach_late_unrelated_owner(speaker_orga_client, event, mocker):
+    email = 'late-unrelated@example.com'
+    clean_email = SpeakerProfileForm.clean_email
+
+    def create_unrelated_after_clean(form):
+        result = clean_email(form)
+        User.objects.create_user(email=email, fullname='Unrelated Person')
+        return result
+
+    mocker.patch.object(SpeakerProfileForm, 'clean_email', create_unrelated_after_clean)
+    response = speaker_orga_client.post(
+        f'{event.orga_urls.speakers}new/',
+        {
+            'fullname': 'New Speaker',
+            'email': email,
+            'biography': 'Speaker bio',
+            'social_links-TOTAL_FORMS': '0',
+            'social_links-INITIAL_FORMS': '0',
+            'social_links-MIN_NUM_FORMS': '0',
+            'social_links-MAX_NUM_FORMS': '1000',
+        },
+    )
+
+    assert response.status_code == 200
+    assert 'email' in response.context['form'].errors
+    unrelated = User.objects.get(email=email)
+    with scope(event=event):
+        assert not SpeakerProfile.objects.filter(event=event, user=unrelated).exists()
+
+
+def test_admin_user_edit_and_create_reject_verified_secondary_email(client, user, mocker):
+    admin = User.objects.create_user(
+        email='admin-edit@example.com',
+        password='admin-password-123!',
+        is_administrator=True,
+        is_staff=True,
+    )
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=user, email=email, verified=True)
+    target = User.objects.create_user(email='target-edit@example.com')
+
+    form = UserEditForm(
+        instance=target,
+        data={
+            'fullname': 'Target',
+            'locale': target.locale,
+            'timezone': target.timezone,
+            'email': email.upper(),
+            'is_active': True,
+        },
+    )
+    assert not form.is_valid()
+    assert form.has_error('email', 'email_taken')
+    assert str(form.errors['email'][0]) == str(EMAIL_UNAVAILABLE)
+
+    client.force_login(admin)
+    session = client.session
+    session['eventyay_auth_login_time'] = int(time.time())
+    session.save()
+    StaffSession.objects.create(user=admin, date_start=admin.date_joined, session_key=session.session_key)
+
+    mocker.patch.object(UserEditForm, 'clean_email', lambda self: email.upper())
+    response = client.post(
+        reverse('eventyay_admin:admin.users.edit', kwargs={'id': target.pk}),
+        {
+            'fullname': 'Target',
+            'locale': target.locale,
+            'timezone': target.timezone,
+            'email': email.upper(),
+            'is_active': True,
+        },
+    )
+    assert response.status_code == 200
+    assert response.context['form'].has_error('email', 'email_taken')
+    assert str(response.context['form'].errors['email'][0]) == str(EMAIL_UNAVAILABLE)
+    target.refresh_from_db()
+    assert target.email == 'target-edit@example.com'
+
+
+def test_submission_add_speaker_rejects_verified_secondary_email(speaker_orga_client, event, user, mocker):
+    with scope(event=event):
+        submission = Submission.objects.create(
+            event=event,
+            title='Proposal',
+            submission_type=event.cfp.default_type,
+        )
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=user, email=email, verified=True)
+
+    with scope(event=event):
+        form = AddSpeakerForm(
+            event=event,
+            submission=submission,
+            require_name=True,
+            data={'email': email.upper(), 'name': 'New Speaker', 'biography': 'Bio'},
+        )
+        assert not form.is_valid()
+    assert form.has_error('email', 'email_taken')
+    assert str(form.errors['email'][0]) == str(EMAIL_UNAVAILABLE)
+
+    mocker.patch.object(AddSpeakerForm, 'clean', lambda self: self.cleaned_data)
+    with scope(event=event):
+        url = submission.orga_urls.speakers
+    response = speaker_orga_client.post(
+        url,
+        {'email': email.upper(), 'name': 'New Speaker', 'biography': 'Bio'},
+    )
+    assert response.status_code == 200
+    assert response.context['form'].has_error('email', 'email_taken')
+    assert str(response.context['form'].errors['email'][0]) == str(EMAIL_UNAVAILABLE)
+    assert not User.objects.filter(email=email).exists()
+
+
+@pytest.fixture
+def speaker_orga_client(client, event):
+    orga = User.objects.create_user(email='speaker-orga@example.com', password='orga-password-123!')
+    team = event.organizer.teams.create(
+        name='Speaker Orga',
+        all_events=True,
+        can_change_event_settings=True,
+        can_change_submissions=True,
+    )
+    team.members.add(orga)
+    client.force_login(orga)
+    return client
+
+
+@pytest.mark.parametrize('race', [False, True])
+def test_speaker_create_rejects_verified_secondary_email(speaker_orga_client, event, user, mocker, race):
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=user, email=email, verified=True)
+    if race:
+        mocker.patch.object(SpeakerProfileForm, 'clean_email', lambda self: email.upper())
+
+    response = speaker_orga_client.post(
+        f'{event.orga_urls.speakers}new/',
+        {
+            'fullname': 'New Speaker',
+            'email': email.upper(),
+            'biography': 'Speaker bio',
+            'social_links-TOTAL_FORMS': '0',
+            'social_links-INITIAL_FORMS': '0',
+            'social_links-MIN_NUM_FORMS': '0',
+            'social_links-MAX_NUM_FORMS': '1000',
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.context['form'].has_error('email', 'email_taken')
+    assert str(response.context['form'].errors['email'][0]) == str(EMAIL_UNAVAILABLE)
+    assert not User.objects.filter(email=email).exists()
+
+
+@pytest.mark.parametrize('race', [False, True])
+def test_speaker_detail_rejects_verified_secondary_email(speaker_orga_client, event, user, mocker, race):
+    owner = User.objects.create_user(email='owner@example.com')
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=owner, email=email, verified=True)
+    with scope(event=event):
+        profile = SpeakerProfile.objects.create(event=event, user=user, display_name='Speaker')
+    original_email = user.email
+    if race:
+        mocker.patch.object(SpeakerProfileForm, 'clean_email', lambda self: email.upper())
+
+    response = speaker_orga_client.post(
+        profile.orga_urls.edit,
+        {
+            'fullname': 'Speaker',
+            'email': email.upper(),
+            'biography': 'Speaker bio',
+            'social_links-TOTAL_FORMS': '0',
+            'social_links-INITIAL_FORMS': '0',
+            'social_links-MIN_NUM_FORMS': '0',
+            'social_links-MAX_NUM_FORMS': '1000',
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.context['form'].has_error('email', 'email_taken')
+    assert str(response.context['form'].errors['email'][0]) == str(EMAIL_UNAVAILABLE)
+    user.refresh_from_db()
+    assert user.email == original_email
+
+
+def test_speaker_detail_allows_unchanged_legacy_conflict(speaker_orga_client, event, user):
+    owner = User.objects.create_user(email='owner@example.com')
+    EmailAddress.objects.create(user=owner, email=user.email, verified=True)
+    with scope(event=event):
+        profile = SpeakerProfile.objects.create(event=event, user=user, display_name='Speaker')
+
+    response = speaker_orga_client.post(
+        profile.orga_urls.edit,
+        {
+            'fullname': 'Updated speaker',
+            'email': user.email,
+            'biography': 'Speaker bio',
+            'social_links-TOTAL_FORMS': '0',
+            'social_links-INITIAL_FORMS': '0',
+        },
+    )
+
+    assert response.status_code == 302
+    with scope(event=event):
+        profile.refresh_from_db()
+    assert profile.display_name == 'Updated speaker'
+
+
+@pytest.mark.parametrize('race', [False, True])
+def test_legacy_invite_registration_rejects_verified_secondary_email(client, organizer, user, mocker, race):
+    email = 'verified-sec@example.com'
+    EmailAddress.objects.create(user=user, email=email, verified=True)
+    team = organizer.teams.create(name='Helpers')
+    inv = TeamInvite.objects.create(team=team, email=email)
+    if race:
+        mocker.patch.object(RegistrationForm, 'clean_email', lambda self: email)
+
+    response = client.post(
+        reverse('eventyay_common:auth.invite', kwargs={'token': inv.token}),
+        {'password': 'Sup3r-Secret-Passw0rd!', 'password_repeat': 'Sup3r-Secret-Passw0rd!'},
+    )
+
+    assert response.status_code == 200
+    assert response.context['form'].has_error('email', 'email_taken')
+    assert str(response.context['form'].errors['email'][0]) == str(EMAIL_UNAVAILABLE)
+    assert not User.objects.filter(email=email).exists()
+    inv.refresh_from_db()
+    assert inv.user_id is None
+
+
+@pytest.mark.parametrize('claim_after_validation', [False, True])
+def test_speaker_api_update_reports_email_ownership_conflict(event, user, claim_after_validation):
+    email = 'speaker-api-claim@example.com'
+    owner = User.objects.create_user(email='owner@example.com')
+    with scope(event=event):
+        profile = SpeakerProfile.objects.create(event=event, user=user, display_name='Speaker')
+        serializer = SpeakerUpdateSerializer(
+            instance=profile, data={'email': email, 'fullname': 'New name'}, partial=True, context={'event': event}
+        )
+        if claim_after_validation:
+            assert serializer.is_valid(), serializer.errors
+        EmailAddress.objects.create(user=owner, email=email, verified=True)
+
+        with pytest.raises(APIValidationError) as exc_info:
+            if claim_after_validation:
+                serializer.save()
+            else:
+                serializer.is_valid(raise_exception=True)
+
+        assert exc_info.value.detail == {'email': [str(EMAIL_UNAVAILABLE)]}
+        profile.refresh_from_db()
+        assert profile.display_name == 'Speaker'
+    user.refresh_from_db()
+    assert user.email != email
+
+
+def test_add_speaker_api_reports_email_ownership_conflict(client, event, user, team, allow_all_entitlements):
+    team.can_change_submissions = True
+    team.save(update_fields=['can_change_submissions'])
+    token = UserApiToken.objects.create(name='Add speaker', user=user, endpoints={'submissions': ['actions']})
+    email = 'add-speaker-api-claim@example.com'
+    owner = User.objects.create_user(email='owner@example.com')
+    EmailAddress.objects.create(user=owner, email=email, verified=True)
+    with scope(event=event):
+        token.events.set([event])
+        submission = Submission.objects.create(event=event, submission_type=event.cfp.default_type, title='Talk')
+
+    response = client.post(
+        f'{event.api_urls.submissions}{submission.code}/add-speaker/',
+        data={'email': email, 'name': 'New Speaker', 'biography': 'Bio'},
+        content_type='application/json',
+        headers={'Authorization': f'Token {token.token}'},
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {'email': [str(EMAIL_UNAVAILABLE)]}
+    assert not User.objects.filter(email=email).exists()

@@ -10,7 +10,8 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.contenttypes.models import ContentType
 from django.contrib.syndication.views import Feed
-from django.db import transaction
+from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.db.models import Count as DbCount, F, OuterRef, Prefetch, Q, Subquery
 from django.db.models.functions import Lower, TruncDate
 from django.forms.models import BaseModelFormSet, inlineformset_factory
@@ -45,6 +46,11 @@ from eventyay.base.models.base import CachedFile
 from eventyay.base.models.cfp import BUILTIN_SESSION_FIELDS, BUILTIN_SPEAKER_FIELDS, normalize_field_order
 from eventyay.base.models.submission import SpeakerRole
 from eventyay.common.views.helpers import is_ajax_request
+from eventyay.eventyay_common.services.email import (
+    EMAIL_UNAVAILABLE,
+    is_email_conflict_error,
+    lock_email,
+)
 from eventyay.base.models.mail import MailTemplateRoles
 from eventyay.base.services.etherpad import (
     EtherpadConfigurationError,
@@ -453,14 +459,21 @@ class SubmissionSpeakers(ReviewerSubmissionFilter, SubmissionViewMixin, FormView
         if not email:
             return super().form_valid(form)
 
-        speaker, invitation = self.object.add_speaker(
-            email=email,
-            name=form.cleaned_data.get('name'),
-            locale=form.cleaned_data.get('locale'),
-            biography=form.cleaned_data.get('biography'),
-            user=self.request.user,
-            send_immediately=form.cleaned_data.get('send_immediately', True),
-        )
+        try:
+            with transaction.atomic():
+                speaker, invitation = self.object.add_speaker(
+                    email=email,
+                    name=form.cleaned_data.get('name'),
+                    locale=form.cleaned_data.get('locale'),
+                    biography=form.cleaned_data.get('biography'),
+                    user=self.request.user,
+                    send_immediately=form.cleaned_data.get('send_immediately', True),
+                )
+        except IntegrityError as exc:
+            if not is_email_conflict_error(exc):
+                raise
+            form.add_error('email', ValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
+            return self.form_invalid(form)
         delivered = invitation.mail_state == SpeakerInvitationMailStates.SENT
         if invitation.mail_state == SpeakerInvitationMailStates.QUEUED:
             delivered = None
@@ -1035,6 +1048,7 @@ class SubmissionContent(ActionFromUrl, ReviewerSubmissionFilter, SubmissionViewM
                             # Recheck skipped questions before add_speaker can create a profile or send mail.
                             removed_id = self.new_speaker_form.removed_speaker_id
                             if removed_id is not None:
+                                lock_email(email)
                                 with scope(event=self.request.event):
                                     user_exists = User.objects.select_for_update().filter(
                                         pk=removed_id, email__iexact=email
@@ -1044,14 +1058,25 @@ class SubmissionContent(ActionFromUrl, ReviewerSubmissionFilter, SubmissionViewM
                                     ).exists():
                                         form.add_error(None, _('The speaker profile changed. Reload and try again.'))
                                         raise RollbackTransaction()
-                            speaker, _invitation = form.instance.add_speaker(
-                                email=email,
-                                name=self.new_speaker_form.cleaned_data.get('name', ''),
-                                locale=self.new_speaker_form.cleaned_data.get('locale'),
-                                user=self.request.user,
-                                biography=self.new_speaker_form.cleaned_data.get('biography'),
-                                send_immediately=self.new_speaker_form.cleaned_data.get('send_immediately', True),
-                            )
+                            try:
+                                with transaction.atomic():
+                                    speaker, _invitation = form.instance.add_speaker(
+                                        email=email,
+                                        name=self.new_speaker_form.cleaned_data.get('name', ''),
+                                        locale=self.new_speaker_form.cleaned_data.get('locale'),
+                                        user=self.request.user,
+                                        biography=self.new_speaker_form.cleaned_data.get('biography'),
+                                        send_immediately=self.new_speaker_form.cleaned_data.get(
+                                            'send_immediately', True
+                                        ),
+                                    )
+                            except IntegrityError as exc:
+                                if not is_email_conflict_error(exc):
+                                    raise
+                                self.new_speaker_form.add_error(
+                                    'email', ValidationError(EMAIL_UNAVAILABLE, code='email_taken')
+                                )
+                                raise RollbackTransaction()
                             with scope(event=self.request.event):
                                 is_removed = SpeakerProfile.objects.filter(
                                     event=self.request.event,

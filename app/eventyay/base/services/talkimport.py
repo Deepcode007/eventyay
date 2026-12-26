@@ -1313,8 +1313,6 @@ def _import_speaker_row(event, settings, record, acting_user, caches=None):
     try:
         with transaction.atomic():
             if user:
-                # The imported name belongs to this event. An account only takes its first one.
-                give_account_first_name(user, name)
                 update_fields = _apply_user_optional_fields(user, **optional_kwargs)
                 if (
                     normalized_email
@@ -1325,6 +1323,8 @@ def _import_speaker_row(event, settings, record, acting_user, caches=None):
                     update_fields.append('email')
                 if update_fields:
                     user.save(update_fields=update_fields)
+                # Run after any email save so User.save() locks the address before the row.
+                give_account_first_name(user, name)
             else:
                 user = User.objects.create_user(
                     password=get_random_string(32),

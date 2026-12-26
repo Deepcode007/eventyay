@@ -1209,7 +1209,10 @@ class Submission(GenerateCode, PretalxModel):
 
         user_created = False
         context = {}
+        from eventyay.eventyay_common.services.email import lock_email
+
         with transaction.atomic(), scope(event=self.event):
+            lock_email(email)
             try:
                 # Lock User before SpeakerProfile (same order as delete_event_profile)
                 # so a submission link never commits without an event profile.

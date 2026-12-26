@@ -3,6 +3,7 @@ import logging
 from contextlib import contextmanager
 
 from allauth.account.models import EmailAddress
+from django import forms
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import (
@@ -529,6 +530,9 @@ class UserEditView(AdministratorPermissionRequiredMixin, RecentAuthenticationReq
 
         with transaction.atomic():
             if not form.cleaned_data['is_active']:
+                email = form.cleaned_data.get('email')
+                if email and 'email' in form.changed_data:
+                    lock_email(email)
                 current_user = get_object_or_404(User.objects.select_for_update(no_key=True), pk=self.object.pk)
                 if current_user.is_active:
                     core_teams = current_user.teams.filter(is_core_team=True)
@@ -538,7 +542,15 @@ class UserEditView(AdministratorPermissionRequiredMixin, RecentAuthenticationReq
                         messages.error(self.request, CORE_TEAM_LAST_MEMBER)
                         return self.form_invalid(form)
 
-            sup = super().form_valid(form)
+            try:
+                with transaction.atomic():
+                    sup = super().form_valid(form)
+            except IntegrityError as exc:
+                if not is_email_conflict_error(exc):
+                    raise
+                self.object.refresh_from_db()
+                form.add_error('email', forms.ValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
+                return self.form_invalid(form)
 
             if 'require_2fa' in form.changed_data and form.cleaned_data['require_2fa']:
                 self.object.log_action('eventyay.user.settings.2fa.enabled', user=self.request.user)
@@ -594,8 +606,10 @@ class UserAnonymizeView(
 
     def post(self, request, *args, **kwargs):
         user_id = self.kwargs.get('id')
+        candidate_email = f'{user_id}@disabled.eventyay.com'
         try:
             with transaction.atomic():
+                lock_email(candidate_email)
                 self.object = get_object_or_404(User.objects.select_for_update(no_key=True), pk=user_id)
                 if self.object.is_active:
                     core_teams = self.object.teams.filter(is_core_team=True)
@@ -605,7 +619,7 @@ class UserAnonymizeView(
                         return redirect(self.get_error_url())
 
                 self.object.log_action('eventyay.user.anonymized', user=request.user)
-                self.object.email = '{}@disabled.eventyay.com'.format(self.object.pk)
+                self.object.email = candidate_email
                 self.object.fullname = ''
                 self.object.is_active = False
                 self.object.notifications_send = False
@@ -719,8 +733,16 @@ class UserCreateView(AdministratorPermissionRequiredMixin, RecentAuthenticationR
         return reverse('eventyay_admin:admin.users')
 
     def form_valid(self, form):
+        try:
+            with transaction.atomic():
+                response = super().form_valid(form)
+        except IntegrityError as exc:
+            if not is_email_conflict_error(exc):
+                raise
+            form.add_error('email', forms.ValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
+            return self.form_invalid(form)
         messages.success(self.request, _('The new user has been created.'))
-        return super().form_valid(form)
+        return response
 
 
 @require_http_methods(['GET'])

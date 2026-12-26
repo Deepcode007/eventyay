@@ -5,7 +5,7 @@ from unittest.mock import DEFAULT
 import pytest
 from django.apps import apps
 from django.core.cache import cache, caches
-from django.db import DatabaseError, connection, connections, transaction
+from django.db import DEFAULT_DB_ALIAS, DatabaseError, connection, connections, transaction
 from django.test.utils import CaptureQueriesContext
 from django_scopes import scope
 from redis.exceptions import RedisError
@@ -376,10 +376,20 @@ def test_lookup_sees_address_reclaimed_by_another_worker(before_commit, whitespa
 
     def create_claimant() -> None:
         try:
-            claimant = User.objects.create_user(email=' a@example.com ', wikimedia_username='ClaimantWiki')
-            if whitespace_changed:
-                claimant.email = ' a@example.com'
-                claimant.save(update_fields=['email'])
+            if before_commit:
+                # Model saves reserve the normalized address until the rename commits.
+                # Seed a legacy writer's padded duplicate to keep exercising cache reconciliation.
+                claimant = User.objects.bulk_create(
+                    [User(email=' a@example.com ', wikimedia_username='ClaimantWiki')]
+                )[0]
+                refresh_account_hash_cache_for_user(claimant.pk, using=DEFAULT_DB_ALIAS)
+                if whitespace_changed:
+                    User.objects.filter(pk=claimant.pk).update(email=' a@example.com')
+            else:
+                claimant = User.objects.create_user(email=' a@example.com ', wikimedia_username='ClaimantWiki')
+                if whitespace_changed:
+                    claimant.email = ' a@example.com'
+                    claimant.save(update_fields=['email'])
         finally:
             connections.close_all()
 

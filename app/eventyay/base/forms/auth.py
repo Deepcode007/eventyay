@@ -17,6 +17,7 @@ from eventyay.base.services.turnstile import (
     record_failed_login_attempt,
     reset_failed_login_attempts,
 )
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE, is_email_claimed_elsewhere
 from eventyay.helpers.dicts import move_to_end
 from eventyay.helpers.http import get_client_ip
 
@@ -200,8 +201,8 @@ class RegistrationForm(TurnstileValidationMixin, forms.Form):
 
     def clean_email(self):
         email = self.cleaned_data['email']
-        if User.objects.filter(email__iexact=email).exists():
-            raise forms.ValidationError(self.error_messages['duplicate_email'], code='duplicate_email')
+        if is_email_claimed_elsewhere(email, None):
+            raise forms.ValidationError(EMAIL_UNAVAILABLE, code='email_taken')
         return email
 
 

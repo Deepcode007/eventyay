@@ -40,6 +40,7 @@ from eventyay.common.sanitizers import sanitize_rich_text
 from eventyay.common.social_links import get_social_link_value
 from eventyay.common.text.phrases import phrases
 from eventyay.common.utils.language import get_current_event_language
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE
 from eventyay.helpers.http import redirect_to_local_url
 from eventyay.person.forms import (
     SpeakerProfileForm,
@@ -1064,11 +1065,28 @@ class UserStep(GenericFlowStep, FormFlowStep):
         context['success_url'] = context['next_url']
         return context
 
+    def render(self, **kwargs):
+        form = kwargs.get('form')
+        if form is not None and form.has_error('register_email', 'email_taken'):
+            messages.error(self.request, EMAIL_UNAVAILABLE)
+        return super().render(**kwargs)
+
+    def stored_user_form(self, request):
+        self.request = request
+        form = self.get_form(from_storage=True)
+        if form.has_error('register_email', 'email_taken'):
+            raise ValidationError({'register_email': form.errors.as_data()['register_email']})
+        return form
+
+    def is_completed(self, request):
+        return self.stored_user_form(request).is_valid()
+
     def done(self, request, draft=False):
         needs_login = not getattr(request.user, 'is_authenticated', False)
         if needs_login:
-            form = self.get_form(from_storage=True)
-            form.is_valid()
+            form = self.stored_user_form(request)
+            if not form.is_valid():
+                raise ValidationError(form.errors.as_data())
             uid = form.save()
             request.user = User.objects.filter(pk=uid).first()
         # This should never happen

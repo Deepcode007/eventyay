@@ -22,7 +22,7 @@ from django.contrib.auth.models import (
 from django.contrib.auth.tokens import default_token_generator
 from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ObjectDoesNotExist
-from django.db import models, router, transaction
+from django.db import IntegrityError, models, router, transaction
 from django.db.models import Func, JSONField, Q, Value
 from django.db.models.expressions import BaseExpression
 from django.db.models.functions import Cast, Coalesce, Concat, Lower, NullIf, Trim, Upper
@@ -206,6 +206,10 @@ def generate_session_token():
 
 def generate_short_token():
     return get_random_string(length=24)
+
+class EmailOwnershipConflict(IntegrityError):
+    pass
+
 
 class SuperuserPermissionSet:
     def __contains__(self, item):
@@ -477,6 +481,7 @@ class User(
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._saved_account_photo = self.account_photo_state()
+        self._saved_email = {}
         self._teamcache = {}
         self.permission_cache = {}
         self.event_profile_cache = {}
@@ -494,10 +499,21 @@ class User(
             if field in self.__dict__
         }
 
+    @classmethod
+    def from_db(cls, db, field_names, values):
+        user = super().from_db(db, field_names, values)
+        user._saved_email = user.email_snapshot()
+        return user
+
+    def email_snapshot(self) -> dict[str, str | None]:
+        return {'email': self.__dict__['email']} if 'email' in self.__dict__ else {}
+
     def __setstate__(self, state):
         super().__setstate__(state)
         if '_saved_account_photo' not in self.__dict__:
             self._saved_account_photo = self.account_photo_state()
+        if '_saved_email' not in self.__dict__:
+            self._saved_email = {} if self._state.adding else self.email_snapshot()
 
     def refresh_from_db(self, using=None, fields=None, from_queryset=None):
         if fields is not None:
@@ -507,6 +523,8 @@ class User(
             (field, value) for field, value in self.account_photo_state().items()
             if fields is None or field in fields
         )
+        if fields is None or 'email' in fields:
+            self._saved_email = self.email_snapshot()
 
     class Meta:
         verbose_name = _('User')
@@ -543,29 +561,49 @@ class User(
             update_fields is None
             or {'avatar', 'avatar_thumbnail', 'avatar_thumbnail_tiny'} & update_fields
         )
-        if update_fields is None and not self._state.adding and not kwargs.get('force_insert'):
-            # An unrelated full save must not put deleted image names back in the row.
-            unchanged_photo_fields = {
+        is_existing_update = not self._state.adding and not kwargs.get('force_insert')
+        if update_fields is None and is_existing_update:
+            # An unrelated full save must not put deleted image names or stale emails back in the row.
+            skip_fields = {
                 field for field, value in self.account_photo_state().items()
                 if self._saved_account_photo.get(field) == value
             }
+            if (
+                'email' in self.__dict__
+                and 'email' in self._saved_email
+                and self.__dict__['email'] == self._saved_email['email']
+            ):
+                skip_fields.add('email')
             update_fields = kwargs['update_fields'] = {
                 field.attname for field in self._meta.concrete_fields
                 if not field.primary_key and not field.generated and field.attname in self.__dict__
-                and field.attname not in unchanged_photo_fields
+                and field.attname not in skip_fields
             }
 
         if (update_fields is None or 'email' in update_fields) and self.email:
             self.email = self.email.lower()
 
         # Determine the account type after locking. Another save can change it while we wait.
-        touches_identity = update_fields is None or not update_fields.isdisjoint(
-            {'email', 'wikimedia_username', 'event', 'event_id'}
+        writes_event = update_fields is None or not update_fields.isdisjoint({'event', 'event_id'})
+        writes_email = update_fields is None or 'email' in update_fields
+        touches_identity = (
+            writes_event or writes_email or update_fields is None or 'wikimedia_username' in update_fields
         )
         lock_identity = touches_identity and self.pk is not None and not kwargs.get('force_insert')
         using = kwargs.get('using') or router.db_for_write(type(self), instance=self)
         kwargs['using'] = using
-        with transaction.atomic(using=using) if lock_identity else nullcontext():
+        candidate_email = self.email if writes_email and self.email else None
+        needs_atomic = lock_identity or bool(candidate_email)
+        if candidate_email:
+            from eventyay.eventyay_common.services.email import (
+                EMAIL_UNAVAILABLE,
+                is_email_claimed_elsewhere,
+                lock_email,
+            )
+
+        with transaction.atomic(using=using) if needs_atomic else nullcontext():
+            if candidate_email:
+                lock_email(candidate_email, using=using)
             stored = None
             if lock_identity:
                 stored = (
@@ -576,6 +614,12 @@ class User(
                     .values_list('event_id', 'email', 'wikimedia_username')
                     .first()
                 )
+            if (
+                candidate_email
+                and (stored is None or stored[1] != candidate_email)
+                and is_email_claimed_elsewhere(candidate_email, self.pk, using=using)
+            ):
+                raise EmailOwnershipConflict(EMAIL_UNAVAILABLE)
             super().save(*args, **kwargs)
             if touches_identity:
                 self._schedule_account_cache_update(stored, update_fields)
@@ -585,6 +629,8 @@ class User(
             (field, value) for field, value in self.account_photo_state().items()
             if saved_fields is None or field in saved_fields
         )
+        if saved_fields is None or 'email' in saved_fields:
+            self._saved_email = self.email_snapshot()
         if should_invalidate_avatar_caches:
             from eventyay.common.image import invalidate_speaker_avatar_caches
 

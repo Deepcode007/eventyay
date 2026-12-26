@@ -23,6 +23,7 @@ from eventyay.common.forms.widgets import (
     TextInputWithAddon,
 )
 from eventyay.common.text.phrases import phrases
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE, is_email_claimed_elsewhere
 from eventyay.submission.forms.resource import (
     SlidesField,
     get_slides_max_count,
@@ -496,6 +497,8 @@ class AddSpeakerForm(QuestionFieldsMixin, forms.Form):
                 with scope(event=self.event):
                     existing_profile = existing_user.profiles.filter(event=self.event).first()
                 existing_biography = bool(existing_profile and existing_profile.biography)
+            elif is_email_claimed_elsewhere(email, None):
+                self.add_error('email', DjangoValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
 
         adding_speaker = bool(data.get('no_email') or email or data.get('name'))
         biography_field = self.fields.get('biography')

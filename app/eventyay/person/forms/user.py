@@ -1,14 +1,21 @@
 from django import forms
 from django.contrib.auth import authenticate
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError, transaction
 from django.utils import timezone, translation
 from django.utils.translation import gettext_lazy as _
 
+from eventyay.base.models import User
 from eventyay.cfp.forms.cfp import CfPFormMixin
 from eventyay.common.forms.fields import NewPasswordConfirmationField, NewPasswordField
 from eventyay.common.forms.renderers import InlineFormLabelRenderer
 from eventyay.common.text.phrases import phrases
-from eventyay.base.models import User
+from eventyay.eventyay_common.services.email import (
+    EMAIL_UNAVAILABLE,
+    is_email_claimed_elsewhere,
+    is_email_conflict_error,
+    lock_email,
+)
 
 
 class UserForm(CfPFormMixin, forms.Form):
@@ -80,15 +87,10 @@ class UserForm(CfPFormMixin, forms.Form):
                 ValidationError(phrases.base.passwords_differ),
             )
 
-        if User.objects.filter(email__iexact=data.get('register_email')).exists():
+        if is_email_claimed_elsewhere(data.get('register_email'), None):
             self.add_error(
                 'register_email',
-                ValidationError(
-                    _(
-                        'We already have a user with that email address. Did you already register '
-                        'before and just need to log in?'
-                    )
-                ),
+                ValidationError(EMAIL_UNAVAILABLE, code='email_taken'),
             )
 
     def clean(self):
@@ -113,12 +115,20 @@ class UserForm(CfPFormMixin, forms.Form):
         if not (data.get('register_email') and data.get('register_password') and data.get('register_name')):
             raise ValidationError(self.FIELDS_ERROR)
 
-        user = User.objects.create_user(
-            name=data.get('register_name').strip(),
-            email=data.get('register_email').lower().strip(),
-            password=data.get('register_password'),
-            locale=translation.get_language(),
-            timezone=timezone.get_current_timezone_name(),
-        )
+        email = data.get('register_email').lower().strip()
+        try:
+            with transaction.atomic():
+                lock_email(email)
+                user = User.objects.create_user(
+                    fullname=data.get('register_name').strip(),
+                    email=email,
+                    password=data.get('register_password'),
+                    locale=translation.get_language(),
+                    timezone=timezone.get_current_timezone_name(),
+                )
+        except IntegrityError as exc:
+            if not is_email_conflict_error(exc):
+                raise
+            raise ValidationError({'register_email': ValidationError(EMAIL_UNAVAILABLE, code='email_taken')}) from exc
         data['user_id'] = user.pk
         return user.pk

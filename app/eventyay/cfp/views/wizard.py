@@ -1,6 +1,7 @@
 import logging
 
 from django.contrib import messages
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import Http404
 from django.shortcuts import redirect, render
@@ -85,6 +86,17 @@ class SubmitWizard(EventPageMixin, View):
             profile_step = request.event.cfp_flow.steps_dict['profile']
             query = {'draft': 1} if request.POST.get('action') == 'draft' else None
             response = redirect(profile_step.get_step_url(request, query=query))
+        except ValidationError as exc:
+            register_email_errors = (
+                exc.error_dict.get('register_email', ()) if hasattr(exc, 'error_dict') else ()
+            )
+            taken_error = next((err for err in register_email_errors if err.code == 'email_taken'), None)
+            if taken_error is None:
+                raise
+            messages.error(request, taken_error.message)
+            user_step = request.event.cfp_flow.steps_dict['user']
+            query = {'draft': 1} if request.POST.get('action') == 'draft' else None
+            response = redirect(user_step.get_step_url(request, query=query))
         finally:
             if not committed:
                 for form in request.default_photo_rollback_forms:

@@ -67,6 +67,12 @@ from eventyay.common.views.mixins import (
     Sortable,
 )
 from eventyay.consts import SizeKey
+from eventyay.eventyay_common.services.email import (
+    EMAIL_UNAVAILABLE,
+    is_email_claimed_elsewhere,
+    is_email_conflict_error,
+    lock_email,
+)
 from eventyay.helpers.http import redirect_to_local_url
 from eventyay.mail.context import get_mail_context
 from eventyay.orga.forms.importers import SpeakerImportProcessForm, csv_sample_values
@@ -78,7 +84,6 @@ from eventyay.person.forms import (
     SpeakerInformationForm,
     SpeakerProfileForm,
 )
-from eventyay.person.forms.profile import get_email_address_error
 from eventyay.person.social_link_mixin import SpeakerSocialLinksMixin
 from eventyay.submission.forms import TalkQuestionsForm
 from eventyay.talk_rules.person import is_only_reviewer
@@ -668,6 +673,7 @@ class SpeakerCreate(
 
             email = form.cleaned_data.get('email')
             if email and not form.cleaned_data.get('no_email'):
+                lock_email(email)
                 existing_user = User.objects.filter(email__iexact=email).first()
                 if existing_user:
                     # Lock User before SpeakerProfile (same order as delete_event_profile and add_speaker).
@@ -686,14 +692,22 @@ class SpeakerCreate(
                             ),
                         )
                         return self.form_invalid(form)
+                    if existing_profile:
+                        form.add_error('email', forms.ValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
+                        return self.form_invalid(form)
+                elif is_email_claimed_elsewhere(email, None):
+                    form.add_error('email', forms.ValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
+                    return self.form_invalid(form)
 
             try:
                 # Nested atomic creates a savepoint so IntegrityError does not abort
                 # the outer transaction before form_invalid re-queries for the response.
                 with transaction.atomic():
                     self.object = form.save()
-            except IntegrityError:
-                form.add_error('email', forms.ValidationError(get_email_address_error()))
+            except IntegrityError as exc:
+                if not is_email_conflict_error(exc):
+                    raise
+                form.add_error('email', forms.ValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
                 return self.form_invalid(form)
 
             user = self.object.user
@@ -869,6 +883,9 @@ class SpeakerDetail(SpeakerSessionMixin, SpeakerSocialLinksMixin, SpeakerViewMix
         if not self.social_media_formset_is_valid():
             return self.get(self.request, *self.args, **self.kwargs)
         with scope(event=self.request.event):
+            email = form.cleaned_data.get('email') if 'email' in form.user_fields else None
+            if email and form.account_email_changed(email):
+                lock_email(email)
             # Lock User before SpeakerProfile (same order as delete_event_profile and add_speaker).
             User.objects.select_for_update().filter(pk=self.profile.user_id).first()
             try:
@@ -881,7 +898,15 @@ class SpeakerDetail(SpeakerSessionMixin, SpeakerSocialLinksMixin, SpeakerViewMix
             if session_options is None:
                 return self.form_invalid(form)
             add_session, existing_sessions = session_options
-            result = super().form_valid(form)
+            try:
+                with transaction.atomic():
+                    result = super().form_valid(form)
+            except IntegrityError as exc:
+                if not is_email_conflict_error(exc):
+                    raise
+                self.object.refresh_from_db()
+                form.add_error('email', forms.ValidationError(EMAIL_UNAVAILABLE, code='email_taken'))
+                return self.form_invalid(form)
             self.save_social_media_formset(self.profile)
             if form.has_changed():
                 form.instance.log_action('eventyay.user.profile.update', person=self.request.user, orga=True)

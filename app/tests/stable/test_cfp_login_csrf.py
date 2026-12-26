@@ -1,11 +1,13 @@
 import pytest
+from allauth.account.models import EmailAddress
 from django.conf import settings
 from django.contrib.auth import SESSION_KEY
 from django.test import Client
 from django.urls import reverse
 from django_scopes import scope
 
-from eventyay.base.models import Submission, SubmissionStates
+from eventyay.base.models import Submission, SubmissionStates, User
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE
 
 
 PROFILE = {'fullname': 'Sam Speaker', 'biography': 'Bio'}
@@ -68,3 +70,30 @@ def test_anonymous_proposal_signs_the_speaker_in(client, event, user):
     client.post(url, data=PROFILE)
 
     assert client.session[SESSION_KEY] == str(user.pk)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize('claim_after_registration_step', [False, True])
+def test_cfp_registration_shows_email_ownership_conflict(client, event, user, claim_after_registration_step):
+    user_url = post_info_step(client, event)
+    email = 'claimed-cfp@example.com'
+    registration = {
+        'register_name': 'New Speaker',
+        'register_email': email,
+        'register_password': 'Strong-Password-123!',
+        'register_password_repeat': 'Strong-Password-123!',
+    }
+    if claim_after_registration_step:
+        profile_url = client.post(user_url, data=registration).url
+
+    EmailAddress.objects.create(user=user, email=email, verified=True)
+
+    if claim_after_registration_step:
+        response = client.post(profile_url, data=PROFILE, follow=True)
+        assert response.redirect_chain == [(user_url, 302)]
+    else:
+        response = client.post(user_url, data=registration)
+
+    assert response.status_code == 200
+    assert str(EMAIL_UNAVAILABLE).encode() in response.content
+    assert not User.objects.filter(email=email).exists()

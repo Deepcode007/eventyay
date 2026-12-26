@@ -1,3 +1,4 @@
+import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from threading import Event
 from time import monotonic
@@ -13,7 +14,8 @@ from django.test import Client, override_settings
 from django.urls import reverse
 from django_scopes import scope
 
-from eventyay.base.models import User
+from eventyay.base.models import SpeakerProfile, User
+from eventyay.base.models.auth import EmailOwnershipConflict, StaffSession
 from eventyay.base.services.user import _account_hash_cache_key, refresh_account_hash_cache
 from eventyay.eventyay_common.adapter import CustomAccountAdapter
 from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE, lock_email
@@ -315,3 +317,203 @@ def test_resend_preserves_mode_redirects_and_rate_limits(client, user, mailoutbo
             assert second.url == email_url
             assert list(messages.get_messages(second.wsgi_request)) == first_messages
         assert [mail.to for mail in mailoutbox] == [[email]]
+
+
+def create_user_claim(email: str) -> str:
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '15s'")
+        User.objects.create_user(email=email)
+        return ''
+    except EmailOwnershipConflict as exc:
+        return str(exc)
+    finally:
+        connections.close_all()
+
+
+@pytest.mark.skipif(connection.vendor != 'postgresql', reason='Requires PostgreSQL advisory locks.')
+@pytest.mark.django_db(transaction=True, available_apps=[app.name for app in apps.get_app_configs()])
+@pytest.mark.parametrize('winner', ['confirm', 'create_user'])
+def test_confirmation_and_create_user_cannot_claim_the_same_email(settings, mocker, winner):
+    settings.SITE_URL = 'https://testserver'
+    settings.SITE_NETLOC = 'testserver'
+    mocker.patch('eventyay.base.models.cache.VersionedModel._set_cache_version_sync')
+    email = 'pending-race@example.com'
+    confirmer = User.objects.create_user(email='confirm@example.com')
+    EmailAddress.objects.create(user=confirmer, email=confirmer.email, primary=True, verified=True)
+    pending = EmailAddress.objects.create(user=confirmer, email=email)
+
+    confirm_client = Client()
+    confirm_client.force_login(confirmer)
+    confirm_url = reverse('account_confirm_email', args=[EmailConfirmationHMAC(pending).key])
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        with transaction.atomic():
+            lock_email(email)
+            if winner == 'confirm':
+                winning_request = executor.submit(post_email_claim, confirm_client, confirm_url, {})
+                wait_for_email_lock(winning_request, 1)
+                losing_request = executor.submit(create_user_claim, email)
+                wait_for_email_lock(losing_request, 2)
+                assert winning_request
+            else:
+                winning_request = executor.submit(create_user_claim, email)
+                wait_for_email_lock(winning_request, 1)
+                losing_request = executor.submit(post_email_claim, confirm_client, confirm_url, {})
+                wait_for_email_lock(losing_request, 2)
+        win_result = winning_request.result(timeout=10)
+        lose_result = losing_request.result(timeout=10)
+
+    pending.refresh_from_db()
+    if winner == 'confirm':
+        assert win_result == []
+        assert lose_result == str(EMAIL_UNAVAILABLE)
+        assert pending.verified
+        assert not User.objects.filter(email=email).exists()
+    else:
+        assert win_result == ''
+        assert lose_result == [str(EMAIL_UNAVAILABLE)]
+        assert not pending.verified
+        assert User.objects.filter(email=email).exists()
+
+
+def post_speaker_detail_email(orga_user: User, url: str, email: str) -> str:
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '15s'")
+        client = Client()
+        client.force_login(orga_user)
+        response = client.post(
+            url,
+            {
+                'fullname': 'Speaker',
+                'email': email,
+                'biography': 'Speaker bio',
+                'social_links-TOTAL_FORMS': '0',
+                'social_links-INITIAL_FORMS': '0',
+                'social_links-MIN_NUM_FORMS': '0',
+                'social_links-MAX_NUM_FORMS': '1000',
+            },
+        )
+        return str(response.status_code)
+    finally:
+        connections.close_all()
+
+
+@pytest.mark.skipif(connection.vendor != 'postgresql', reason='Requires PostgreSQL advisory locks.')
+@pytest.mark.django_db(transaction=True, available_apps=[app.name for app in apps.get_app_configs()])
+def test_speaker_detail_locks_email_before_user_row(event, mocker):
+    mocker.patch('eventyay.base.models.cache.VersionedModel._set_cache_version_sync')
+    email = 'target-speaker@example.com'
+    orga = User.objects.create_user(email='orga@example.com')
+    team = event.organizer.teams.create(
+        name='Orga',
+        all_events=True,
+        can_change_event_settings=True,
+        can_change_submissions=True,
+    )
+    team.members.add(orga)
+    speaker = User.objects.create_user(email='speaker@example.com')
+    with scope(event=event):
+        profile = SpeakerProfile.objects.create(event=event, user=speaker, display_name='Speaker')
+        url = profile.orga_urls.edit
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transaction.atomic():
+            lock_email(email)
+            request = executor.submit(post_speaker_detail_email, orga, url, email)
+            wait_for_email_lock(request, 1, lock_type='advisory')
+            # The User row must still be unlocked while SpeakerDetail waits on the advisory lock.
+            User.objects.select_for_update(nowait=True).get(pk=speaker.pk)
+        assert request.result(timeout=10) == '302'
+
+    speaker.refresh_from_db()
+    assert speaker.email == email
+
+
+def post_admin_user_edit(admin_user: User, url: str, data: dict[str, object]) -> str:
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '15s'")
+        client = Client()
+        client.force_login(admin_user)
+        session = client.session
+        session['eventyay_auth_login_time'] = int(time.time())
+        session.save()
+        StaffSession.objects.create(user=admin_user, date_start=admin_user.date_joined, session_key=session.session_key)
+        response = client.post(url, data)
+        return str(response.status_code)
+    finally:
+        connections.close_all()
+
+
+@pytest.mark.skipif(connection.vendor != 'postgresql', reason='Requires PostgreSQL advisory locks.')
+@pytest.mark.django_db(transaction=True, available_apps=[app.name for app in apps.get_app_configs()])
+def test_admin_user_edit_deactivation_locks_email_before_user_row(mocker):
+    mocker.patch('eventyay.base.models.cache.VersionedModel._set_cache_version_sync')
+    admin = User.objects.create_user(
+        email='admin-lock@example.com',
+        password='admin-password-123!',
+        is_administrator=True,
+        is_staff=True,
+    )
+    target = User.objects.create_user(email='old-target@example.com')
+    new_email = 'new-target@example.com'
+    url = reverse('eventyay_admin:admin.users.edit', kwargs={'id': target.pk})
+    data = {
+        'fullname': 'Target',
+        'locale': target.locale,
+        'timezone': target.timezone,
+        'email': new_email,
+    }
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transaction.atomic():
+            lock_email(new_email)
+            request = executor.submit(post_admin_user_edit, admin, url, data)
+            wait_for_email_lock(request, 1, lock_type='advisory')
+            User.objects.select_for_update(nowait=True).get(pk=target.pk)
+        assert request.result(timeout=10) == '302'
+
+    target.refresh_from_db()
+    assert target.email == new_email
+    assert not target.is_active
+
+
+def post_general_settings(account: User, url: str) -> str:
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = '5s'")
+        client = Client()
+        client.force_login(account)
+        response = client.post(
+            url,
+            {
+                'fullname': 'Updated Name',
+                'locale': account.locale,
+                'timezone': account.timezone,
+                'default_job_title': '',
+                'default_organization': '',
+                'default_biography': '',
+            },
+        )
+        return str(response.status_code)
+    finally:
+        connections.close_all()
+
+
+@pytest.mark.skipif(connection.vendor != 'postgresql', reason='Requires PostgreSQL advisory locks.')
+@pytest.mark.django_db(transaction=True, available_apps=[app.name for app in apps.get_app_configs()])
+def test_general_settings_full_save_does_not_wait_on_email_lock(mocker):
+    mocker.patch('eventyay.base.models.cache.VersionedModel._set_cache_version_sync')
+    account = User.objects.create_user(email='settings-user@example.com', fullname='Original')
+    url = reverse('eventyay_common:account.general')
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transaction.atomic():
+            lock_email(account.email)
+            request = executor.submit(post_general_settings, account, url)
+            assert request.result(timeout=10) == '302'
+
+    account.refresh_from_db()
+    assert account.fullname == 'Updated Name'

@@ -68,6 +68,7 @@ from eventyay.common import exceptions
 from eventyay.common.auth import TokenAuthentication
 from eventyay.common.exceptions import SubmissionError
 from eventyay.common.text.rich_text import is_empty_rich_text
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE, is_email_conflict_error
 from eventyay.talk_rules.submission import (
     can_list_submissions,
     get_request_team,
@@ -495,12 +496,17 @@ class SubmissionViewSet(WriteRulesMixin, PretalxViewSetMixin, viewsets.ModelView
             # Update data so we don't pass empty rich text to add_speaker
             data['biography'] = provided_bio
 
-        submission.add_speaker(
-            email=data['email'],
-            name=data.get('name'),
-            locale=data.get('locale'),
-            biography=data.get('biography')
-        )
+        try:
+            submission.add_speaker(
+                email=data['email'],
+                name=data.get('name'),
+                locale=data.get('locale'),
+                biography=data.get('biography'),
+            )
+        except IntegrityError as exc:
+            if not is_email_conflict_error(exc):
+                raise
+            raise serializers.ValidationError({'email': [EMAIL_UNAVAILABLE]}) from exc
         submission.refresh_from_db()
         return Response(SubmissionOrgaSerializer(submission).data)
 

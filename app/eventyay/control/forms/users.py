@@ -4,12 +4,12 @@ from django.contrib.auth.password_validation import (
     password_validators_help_texts,
     validate_password,
 )
-from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from eventyay.timezones import common_timezones
 
 from eventyay.base.models import User
 from eventyay.base.models.auth import StaffSession
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE, is_email_claimed_elsewhere
 from eventyay.helpers.timezone import format_timezone_name
 
 
@@ -85,10 +85,12 @@ class UserEditForm(forms.ModelForm):
             )
         if not email:
             return None
-        if User.objects.filter(Q(email__iexact=email) & ~Q(pk=self.instance.pk)).exists():
+        if email.lower() == (self.instance.email or '').strip().lower():
+            return self.instance.email
+        if is_email_claimed_elsewhere(email, self.instance.pk):
             raise forms.ValidationError(
-                self.error_messages['duplicate_identifier'],
-                code='duplicate_identifier',
+                EMAIL_UNAVAILABLE,
+                code='email_taken',
             )
         return email
 

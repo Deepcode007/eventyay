@@ -20,6 +20,7 @@ from django_scopes.forms import SafeModelChoiceField, SafeModelMultipleChoiceFie
 from i18nfield.forms import I18nModelForm
 
 from eventyay.base.models import Event, SpeakerProfile, TalkQuestion, TalkQuestionTarget, User
+from eventyay.base.models.auth import EmailOwnershipConflict
 from eventyay.base.models.cfp import default_fields
 from eventyay.base.models.information import SpeakerInformation
 from eventyay.base.models.profile import (
@@ -54,6 +55,7 @@ from eventyay.common.forms.widgets import (
 from eventyay.common.language import language
 from eventyay.common.text.phrases import phrases
 from eventyay.common.text.rich_text import is_empty_rich_text
+from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE, is_email_claimed_elsewhere, lock_email
 from eventyay.person import photos
 from eventyay.schedule.forms import AvailabilitiesFormMixin
 
@@ -395,6 +397,19 @@ class SpeakerProfileForm(
             and (field != 'email' or self.with_email)
         ]
 
+    def is_user_associated_with_event(self, existing_user) -> bool:
+        return (
+            existing_user.profiles.filter(event=self.event).exists()
+            or existing_user.submissions.filter(event=self.event).exists()
+            or existing_user.teams.filter(
+                Q(organizer=self.event.organizer)
+                & (Q(all_events=True) | Q(limit_events=self.event))
+            ).exists()
+        )
+
+    def account_email_changed(self, email: str | None) -> bool:
+        return (email or '').strip().lower() != (self.user.email or '').strip().lower()
+
     def clean_email(self):
         # email is declared before no_email, so clean_email runs before no_email
         # lands in cleaned_data. Read the submitted checkbox from data instead.
@@ -407,23 +422,17 @@ class SpeakerProfileForm(
         email = self.cleaned_data.get('email')
         if not email:
             return None
+        if self.user and not self.account_email_changed(email):
+            return email
         qs = User.objects.all()
         if self.user:
             qs = qs.exclude(pk=self.user.pk)
         existing_user = qs.filter(email__iexact=email).first()
         if existing_user:
             if self.user:
-                raise ValidationError(get_email_address_error())
+                raise ValidationError(EMAIL_UNAVAILABLE, code='email_taken')
             # Create path: only reuse users already associated with this event.
-            is_associated = (
-                existing_user.profiles.filter(event=self.event).exists()
-                or existing_user.submissions.filter(event=self.event).exists()
-                or existing_user.teams.filter(
-                    Q(organizer=self.event.organizer)
-                    & (Q(all_events=True) | Q(limit_events=self.event))
-                ).exists()
-            )
-            if not is_associated:
+            if not self.is_user_associated_with_event(existing_user):
                 raise ValidationError(
                     _(
                         'A user with this email address exists but is not associated with this event. '
@@ -432,7 +441,9 @@ class SpeakerProfileForm(
                     )
                 )
             if existing_user.profiles.filter(event=self.event).exists():
-                raise ValidationError(get_email_address_error())
+                raise ValidationError(EMAIL_UNAVAILABLE, code='email_taken')
+        elif is_email_claimed_elsewhere(email, self.user.pk if self.user else None):
+            raise ValidationError(EMAIL_UNAVAILABLE, code='email_taken')
         return email
 
     def clean_avatar(self):
@@ -523,20 +534,25 @@ class SpeakerProfileForm(
         self._user_was_preexisting = False
         if not self.user:
             email = self.cleaned_data.get('email')
-            existing_user = User.objects.filter(email__iexact=email).first() if email else None
-            if existing_user:
-                self.user = existing_user
-                self._user_was_preexisting = True
-            else:
-                self.user = User(
-                    email=email,
-                    locale=self.event.locale,
-                    timezone=self.event.timezone,
-                )
+            with transaction.atomic():
                 if email:
-                    self.user.pw_reset_token = get_random_string(32)
-                    self.user.pw_reset_time = now() + dt.timedelta(days=60)
-                self.user.save()
+                    lock_email(email)
+                existing_user = User.objects.filter(email__iexact=email).first() if email else None
+                if existing_user:
+                    if not self.is_user_associated_with_event(existing_user):
+                        raise EmailOwnershipConflict(EMAIL_UNAVAILABLE)
+                    self.user = existing_user
+                    self._user_was_preexisting = True
+                else:
+                    self.user = User(
+                        email=email,
+                        locale=self.event.locale,
+                        timezone=self.event.timezone,
+                    )
+                    if email:
+                        self.user.pw_reset_token = get_random_string(32)
+                        self.user.pw_reset_time = now() + dt.timedelta(days=60)
+                    self.user.save()
 
         # Organizers may attach an existing account, but only fill in a missing name.
         self.save_account_fields(name_only=self._user_was_preexisting)
@@ -760,8 +776,10 @@ class SpeakerProfileForm(
         email is left alone and only a missing name is filled in.
         """
         if 'email' in self.user_fields and not name_only:
-            self.user.email = self.cleaned_data.get('email')
-            self.user.save(update_fields=['email'])
+            email = self.cleaned_data.get('email')
+            if self.account_email_changed(email):
+                self.user.email = email
+                self.user.save(update_fields=['email'])
         if 'fullname' in self.user_fields:
             give_account_first_name(self.user, self.cleaned_data.get('fullname'))
 
