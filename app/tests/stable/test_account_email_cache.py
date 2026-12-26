@@ -54,6 +54,7 @@ def test_login_change_publishes_identity_only_on_commit(user, mocker, django_cap
     with django_capture_on_commit_callbacks(execute=True):
         original = resolve_account_fields_by_token_ids([old_token, new_token])
     assert set(original) == {old_token}
+    cache.set(new_key, _EMAIL_HASH_CACHE_MISS)
     enqueue = mocker.patch('eventyay.common.mail.mail_send_task.apply_async')
     invalidate_avatars = mocker.patch('eventyay.common.image.invalidate_speaker_avatar_caches')
     form = LoginInfoForm(
@@ -522,16 +523,21 @@ def test_account_lookup_batches_matches_and_caches_misses(django_assert_num_quer
     locks = [query['sql'] for query in queries[fill_start:] if 'FOR UPDATE' in query['sql']]
     assert len(locks) == 1
     assert 'SKIP LOCKED' in locks[0]
+    miss_key = _account_hash_cache_key(tokens[-1])
+    assert cache.get(miss_key) is None
+    assert resolve_account_fields_by_token_ids(tokens) == result
+    assert cache.get(miss_key) == _EMAIL_HASH_CACHE_MISS
     with django_assert_num_queries(0):
         assert resolve_account_fields_by_token_ids(tokens) == result
 
 
+@committed_db
 @pytest.mark.parametrize('method', ['set_many', 'add'])
-def test_lookup_cache_failure_does_not_abort_commit(user, mocker, caplog, django_capture_on_commit_callbacks, method):
+def test_lookup_cache_failure_does_not_abort_commit(user, mocker, caplog, method):
     mocker.patch.object(caches['default'], method, side_effect=RedisError('redis unavailable'))
+    cache.clear()
     tokens = [encode_email(user.email), encode_email('absent@example.com')]
-    with django_capture_on_commit_callbacks(execute=True):
-        assert set(resolve_account_fields_by_token_ids(tokens)) == {tokens[0]}
+    assert set(resolve_account_fields_by_token_ids(tokens)) == {tokens[0]}
     assert 'Failed to cache account lookup results' in caplog.text
 
 

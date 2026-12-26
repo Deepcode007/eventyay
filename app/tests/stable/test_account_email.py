@@ -233,10 +233,20 @@ def test_pending_secondary_is_not_a_login_address(user, claimed):
     assert authenticate(username=email.upper(), password='testpass123') is None
 
 
+def test_legacy_mixed_case_primary_takes_precedence(user):
+    email = 'Owner@Example.com'
+    User.objects.filter(pk=user.pk).update(email=email)
+    other_password = 'different-password-776!'
+    other = User.objects.create_user(email='other@example.com', password=other_password)
+    EmailAddress.objects.create(user=other, email=email.lower(), verified=True)
+
+    assert authenticate(email=email.lower(), password='testpass123') == user
+    assert authenticate(email=email.lower(), password=other_password) is None
+
+
 def test_verified_secondary_remains_a_login_address(user):
-    email = 'secondary@example.com'
-    EmailAddress.objects.create(user=user, email=email, verified=True)
-    assert authenticate(email=email, password='testpass123') == user
+    EmailAddress.objects.create(user=user, email='Secondary@Example.com', verified=True)
+    assert authenticate(email='secondary@example.com', password='testpass123') == user
 
 
 @pytest.mark.parametrize('primary', [True, False], ids=['unverified-primary', 'verified-secondary'])

@@ -18,7 +18,7 @@ from django.db.models import Case, CharField, Exists, F, Func, OuterRef, Q, Text
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.functions import Cast, Coalesce, Lower, NullIf, Trim, Upper
 from django.db.models.lookups import Exact
-from django.db.transaction import atomic, on_commit
+from django.db.transaction import atomic, get_autocommit, on_commit
 from django.utils.timezone import now
 from django_scopes import scopes_disabled
 from redis.exceptions import RedisError
@@ -507,8 +507,9 @@ def resolve_account_fields_by_token_ids(token_ids):
                 resolve_rows(pending_rows, pending_tokens)
             if unrelated_cold:
                 resolve_rows(accounts.iterator(chunk_size=2000), unrelated_cold)
-        if cold:
-            misses = cold.difference(result)
+        # A miss can become stale before a deferred callback runs.
+        misses = cold.difference(result) if cold and get_autocommit(using) else set()
+        if matches or misses:
             on_commit(partial(publish_account_hash_cache_fill, matches, misses, using=using), using=using)
 
     return {

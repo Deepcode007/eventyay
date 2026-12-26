@@ -11,8 +11,7 @@ class AccountAuthenticationBackend(AuthenticationBackend):
             return None
 
         # Never try another account's password when the sign-in address has an owner.
-        email = email.lower()
-        user = User.objects.filter(email=email).first()
+        user = User.objects.filter(email__iexact=email).first()
         if user is None:
-            user = User.objects.filter(emailaddress__email=email, emailaddress__verified=True).first()
+            user = User.objects.filter(emailaddress__email__iexact=email, emailaddress__verified=True).first()
         return self._check_password(user, password)
