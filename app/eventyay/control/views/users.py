@@ -12,7 +12,7 @@ from django.contrib.auth import (
     login,
 )
 from django.contrib.auth.mixins import LoginRequiredMixin
-from django.db import DatabaseError, transaction
+from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import CharField, Exists, OuterRef, Value
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Coalesce
@@ -49,6 +49,12 @@ from eventyay.control.forms.users import UserEditForm
 from eventyay.control.permissions import AdministratorPermissionRequiredMixin
 from eventyay.control.views import CreateView, UpdateView
 from eventyay.control.views.user import RecentAuthenticationRequiredMixin
+from eventyay.eventyay_common.services.email import (
+    EMAIL_UNAVAILABLE,
+    is_email_claimed_elsewhere,
+    is_email_conflict_error,
+    lock_email,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -213,43 +219,73 @@ class UserListView(AdministratorPermissionRequiredMixin, ListView):
         return primary_email
 
     def _handle_toggle_verified(self, request, target_user):
-        if not target_user.email:
-            if request.headers.get('x-requested-with') == 'XMLHttpRequest':
-                return JsonResponse(
-                    {'status': 'error', 'message': str(_('This user has no email address.'))},
-                    status=400,
-                )
-            messages.error(request, _('This user has no email address.'))
+        is_xhr = request.headers.get('x-requested-with') == 'XMLHttpRequest'
+
+        def error_response(message, status=400):
+            if is_xhr:
+                return JsonResponse({'status': 'error', 'message': str(message)}, status=status)
+            messages.error(request, message)
             return redirect(reverse('eventyay_admin:admin.users'))
 
-        with transaction.atomic():
-            primary_email = self._get_or_create_primary_email(target_user)
+        if not target_user.email:
+            return error_response(_('This user has no email address.'))
 
-            if not primary_email:
-                if request.headers.get('x-requested-with') == 'XMLHttpRequest':
-                    return JsonResponse(
-                        {'status': 'error', 'message': str(_('This user has no primary email address.'))},
-                        status=400,
-                    )
-                messages.error(request, _('This user has no primary email address.'))
-                return redirect(reverse('eventyay_admin:admin.users'))
+        candidate_email = (
+            EmailAddress.objects.filter(user=target_user, primary=True)
+            .values_list('email', flat=True)
+            .first()
+            or target_user.email
+        )
 
-            from django.db.models import Case, When, Value, BooleanField
-            EmailAddress.objects.filter(pk=primary_email.pk).update(
-                verified=Case(
-                    When(verified=True, then=Value(False)),
-                    default=Value(True),
-                    output_field=BooleanField()
-                )
-            )
-            primary_email.refresh_from_db()
-            new_verified_status = primary_email.verified
+        try:
+            while True:
+                with transaction.atomic():
+                    lock_email(candidate_email)
+                    try:
+                        locked_user = User.objects.select_for_update(no_key=True).get(
+                            pk=target_user.pk, event__isnull=True
+                        )
+                    except User.DoesNotExist:
+                        return error_response(_('User not found.'), status=404)
+
+                    if not locked_user.email:
+                        return error_response(_('This user has no email address.'))
+
+                    addresses = EmailAddress.objects.select_for_update().filter(user=locked_user)
+                    primary_email = addresses.filter(primary=True).first()
+                    if primary_email is None:
+                        primary_email = addresses.filter(email__iexact=locked_user.email).first()
+                    actual_email = primary_email.email if primary_email else locked_user.email
+                    if actual_email != candidate_email:
+                        candidate_email = actual_email
+                        # Release this attempt's locks even when inside an outer transaction.
+                        transaction.set_rollback(True)
+                        continue
+
+                    if primary_email is None:
+                        primary_email, _created = addresses.get_or_create(user=locked_user, email=actual_email)
+
+                    new_verified_status = not primary_email.verified
+                    if new_verified_status and is_email_claimed_elsewhere(actual_email, locked_user.pk):
+                        transaction.set_rollback(True)
+                        return error_response(EMAIL_UNAVAILABLE)
+
+                    primary_email.primary = True
+                    primary_email.verified = new_verified_status
+                    primary_email.save(update_fields=['primary', 'verified'])
+                    target_user.email = locked_user.email
+                    break
+        except IntegrityError as exc:
+            if not is_email_conflict_error(exc):
+                raise
+            return error_response(EMAIL_UNAVAILABLE)
+
         target_user.log_action(
             'eventyay.user.settings.changed',
             user=request.user,
             data={'email_verified': new_verified_status},
         )
-        if request.headers.get('x-requested-with') == 'XMLHttpRequest':
+        if is_xhr:
             return JsonResponse({
                 'status': 'ok',
                 'is_verified': new_verified_status,

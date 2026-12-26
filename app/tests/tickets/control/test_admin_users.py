@@ -355,15 +355,15 @@ class UserToggleViewsTest(TestCase):
         self.assertEqual(data['status'], 'error')
         self.assertIn('has no email address', data['message'])
 
-    @patch('allauth.account.models.EmailAddress.objects.create')
-    def test_toggle_verified_missing_primary_email(self, mock_create):
-        mock_create.return_value = None
-        EmailAddress.objects.filter(user=self.target_user).delete()
+    def test_toggle_verified_creates_missing_primary_email(self):
+        self.email_address.delete()
         response = self._post_as_admin('toggle_verified', self.target_user.pk)
-        self.assertEqual(response.status_code, 400)
-        data = json.loads(response.content)
-        self.assertEqual(data['status'], 'error')
-        self.assertIn('has no primary email address', data['message'])
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'status': 'ok', 'is_verified': True})
+        primary_email = EmailAddress.objects.get(user=self.target_user, primary=True)
+        self.assertEqual(primary_email.email, self.target_user.email)
+        self.assertTrue(primary_email.verified)
 
     def test_toggle_spam_flips_field(self):
         self.assertFalse(self.target_user.is_spam)
