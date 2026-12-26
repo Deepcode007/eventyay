@@ -54,10 +54,15 @@ class EmailAddressManagementView(LoginRequiredMixin, AccountMenuMixIn, EmailView
         address = self._get_email_address(request)
         if address is None:
             return None
-        if is_email_claimed_elsewhere(address.email, address.user_id):
-            messages.error(request, EMAIL_UNAVAILABLE)
-            return redirect(self.get_success_url())
-        return super()._action_send(request, *args, **kwargs)
+        with transaction.atomic():
+            lock_email(address.email)
+            address = self._get_email_address(request)
+            if address is None:
+                return None
+            if is_email_claimed_elsewhere(address.email, address.user_id):
+                messages.error(request, EMAIL_UNAVAILABLE)
+                return redirect(self.get_success_url())
+            return super()._action_send(request, *args, **kwargs)
 
     def _action_primary(self, request, *args, **kwargs):
         address = self._get_email_address(request)
