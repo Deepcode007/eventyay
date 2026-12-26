@@ -1,17 +1,19 @@
+from urllib.parse import urlsplit
+
 import pytest
-from allauth.account.forms import SignupForm
 from allauth.account.internal.flows.email_verification_by_code import EMAIL_VERIFICATION_CODE_SESSION_KEY
 from allauth.account.internal.stagekit import LOGIN_SESSION_KEY
 from allauth.account.models import EmailAddress, EmailConfirmationHMAC
 from bs4 import BeautifulSoup
 from django.contrib import messages
+from django.contrib.auth import SESSION_KEY, authenticate
 from django.db import IntegrityError
 from django.test import Client, override_settings
 from django.urls import reverse
 
 from eventyay.base.models import User
 from eventyay.common.consts import KEY_SIGNUP_KEEP_LOGGED_IN
-from eventyay.eventyay_common.forms.email import AddAccountEmailForm
+from eventyay.eventyay_common.forms.email import AccountSignupForm, AddAccountEmailForm
 from eventyay.eventyay_common.services.email import EMAIL_UNAVAILABLE
 from eventyay.person.forms.auth import LoginInfoForm
 
@@ -156,6 +158,91 @@ def test_confirmation_rechecks_the_account_on_the_link(client, user, email_url, 
     assert client.post(confirmation_url(primary), secure=True).status_code == 302
     primary.refresh_from_db()
     assert primary.verified
+
+
+def mailed_confirmation_url(message):
+    prefix = reverse('account_email_verification_sent')
+    links = [urlsplit(word).path for word in message.body.split() if word.startswith('https://')]
+    (link,) = [path for path in links if path.startswith(prefix)]
+    return link
+
+
+@pytest.mark.parametrize(
+    'password', ['testpass123', 'different-password-776!'], ids=['same-password', 'different-password']
+)
+def test_signup_claims_another_accounts_pending_secondary(client, user, email_url, mailoutbox, password):
+    email = 'pending@example.com'
+    assert client.post(email_url, {'email': email, 'action_add': ''}, secure=True).status_code == 302
+    old_link = mailed_confirmation_url(mailoutbox.pop())
+
+    # A second browser signs up and returns to the regular login without confirming.
+    other = Client()
+    signup = other.post(
+        reverse('account_signup'),
+        {'email': email.upper(), 'password1': password, 'password2': password},
+        secure=True,
+    )
+    assert signup.url == reverse('account_email_verification_sent')
+    assert SESSION_KEY not in other.session
+    owner = User.objects.get(email=email)
+    assert owner.pk != user.pk
+    primary = owner.emailaddress_set.get(email=email, primary=True)
+    assert not primary.verified
+    new_link = mailed_confirmation_url(mailoutbox.pop())
+
+    login = other.post(reverse('auth.login'), {'email': email, 'password': password}, secure=True)
+    assert login.status_code == 302
+    assert int(other.session[SESSION_KEY]) == owner.pk
+    assert int(client.session[SESSION_KEY]) == user.pk
+
+    page = client.get(old_link, secure=True)
+    assert page.status_code == 200
+    assert str(EMAIL_UNAVAILABLE) in page.content.decode()
+    assert not BeautifulSoup(page.content, 'html.parser').find('form', action=old_link)
+    assert_unavailable(client.post(old_link, secure=True))
+    assert_unavailable(client.post(email_url, {'email': email, 'action_send': ''}, secure=True))
+    assert not mailoutbox
+    assert user.emailaddress_set.filter(email=email, primary=False, verified=False).exists()
+
+    assert other.post(new_link, secure=True).status_code == 302
+    primary.refresh_from_db()
+    assert primary.verified
+
+
+@pytest.mark.parametrize('claimed', [False, True])
+def test_pending_secondary_is_not_a_login_address(user, claimed):
+    email = 'pending@example.com'
+    EmailAddress.objects.create(user=user, email=email)
+    if claimed:
+        User.objects.create_user(email=email, password='different-password-776!')
+    assert authenticate(email=email, password='testpass123') is None
+    assert authenticate(username=email.upper(), password='testpass123') is None
+
+
+def test_verified_secondary_remains_a_login_address(user):
+    email = 'secondary@example.com'
+    EmailAddress.objects.create(user=user, email=email, verified=True)
+    assert authenticate(email=email, password='testpass123') == user
+
+
+@pytest.mark.parametrize('primary', [True, False], ids=['unverified-primary', 'verified-secondary'])
+@override_settings(SITE_URL='https://testserver', SITE_NETLOC='testserver')
+def test_signup_preserves_existing_account_response(client, user, mocker, primary):
+    email = user.email if primary else 'verified-secondary@example.com'
+    EmailAddress.objects.create(user=user, email=email, primary=primary, verified=not primary)
+    notify = mocker.patch('eventyay.eventyay_common.adapter.CustomAccountAdapter.send_account_already_exists_mail')
+    password = 'different-password-776!'
+    response = client.post(
+        reverse('account_signup'),
+        {'email': email.upper(), 'password1': password, 'password2': password},
+        secure=True,
+    )
+    assert response.url == reverse('account_email_verification_sent')
+    notify.assert_called_once_with(email)
+    assert SESSION_KEY not in client.session
+    assert not User.objects.filter(email=email).exclude(pk=user.pk).exists()
+    user.refresh_from_db()
+    assert user.check_password('testpass123')
 
 
 def test_confirmation_rolls_back_a_late_verified_email_conflict(client, user, email_url, mocker):
@@ -359,14 +446,14 @@ def test_primary_change_propagates_other_unique_violations(client, user, email_u
 @override_settings(SITE_URL='https://testserver', SITE_NETLOC='testserver')
 def test_signup_rechecks_an_address_claimed_after_validation(client, user, mocker):
     email = 'late-claim@example.com'
-    validate_email = SignupForm.validate_unique_email
+    validate_email = AccountSignupForm.validate_unique_email
 
     def claim_after_validation(form, value):
         result = validate_email(form, value)
         EmailAddress.objects.create(user=user, email=value, verified=True)
         return result
 
-    mocker.patch.object(SignupForm, 'validate_unique_email', claim_after_validation)
+    mocker.patch.object(AccountSignupForm, 'validate_unique_email', claim_after_validation)
     notify = mocker.patch('eventyay.eventyay_common.adapter.CustomAccountAdapter.send_account_already_exists_mail')
     response = client.post(
         reverse('account_signup'),

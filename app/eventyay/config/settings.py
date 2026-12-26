@@ -556,8 +556,8 @@ TEMPLATES = (
 AUTHENTICATION_BACKENDS = (
     'rules.permissions.ObjectPermissionBackend',
     'django.contrib.auth.backends.ModelBackend',
-    # To support multiple email addresses per user, we use django-allauth's authentication backend.
-    'allauth.account.auth_backends.AuthenticationBackend',
+    # Allow verified secondary addresses while keeping pending addresses out of login.
+    'eventyay.eventyay_common.auth_backends.AccountAuthenticationBackend',
 )
 
 # Password validation

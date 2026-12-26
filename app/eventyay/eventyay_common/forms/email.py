@@ -1,4 +1,5 @@
 from allauth.account import app_settings
+from allauth.account.adapter import get_adapter
 from allauth.account.forms import AddEmailForm, SignupForm
 from allauth.account.internal.flows.email_verification import send_verification_email_to_address
 from allauth.account.models import EmailAddress
@@ -47,6 +48,20 @@ class AddAccountEmailForm(AddEmailForm):
 
 
 class AccountSignupForm(SignupForm):
+    def validate_unique_email(self, value: str) -> str:
+        # Allauth counts even unverified secondary addresses as existing accounts.
+        if is_email_claimed_elsewhere(value, None):
+            return super().validate_unique_email(value)
+        return get_adapter().validate_unique_email(value)
+
+    def save(self, request: HttpRequest) -> User:
+        user = super().save(request)
+        # Allauth skips setup when another user has the same pending address.
+        if user.email and not user.emailaddress_set.exists():
+            primary = EmailAddress.objects.create(user=user, email=user.email, primary=True)
+            EmailAddress.objects.fill_cache_for_user(user, [primary])
+        return user
+
     def try_save(self, request: HttpRequest) -> tuple[User | None, HttpResponse | None]:
         email = self.cleaned_data.get('email')
         if email and not self.account_already_exists:
